@@ -1,0 +1,821 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2016
+VERSION=0.1.0
+if [ $# -eq 1 ]; then
+  case $1 in -v | -V | --version) echo "$VERSION"; exit 0 ;; esac
+fi
+set -o pipefail
+
+self=${BASH_SOURCE[0]}
+while [ -L "$self" ]; do
+  target=$(readlink "$self")
+  case $target in /*) self=$target ;; *) self=$(dirname "$self")/$target ;; esac
+done
+REPO=$(cd "$(dirname "$self")" && pwd -P)
+STATE_DIR=${XDG_STATE_HOME:-$HOME/.local/state}/gopher-agents
+MACHINE_FILE=$HOME/.config/kit/machine.toml
+
+COMMAND=
+CONFIG=$REPO/config.json
+CHECK=
+FORCE=
+YES=
+NAME=
+CHANGES=()
+PROBLEMS=()
+SKILL_ROWS=()
+SEP=$'\x1f'
+
+tilde() { case $1 in "$HOME"*) printf '~%s' "${1#"$HOME"}" ;; *) printf '%s' "$1" ;; esac; }
+phys() { (cd "$1" 2>/dev/null && pwd -P); }
+
+cell() {
+  case $1 in
+    *[,:\"]* | " "* | *" " | "") printf '"%s"' "$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g')" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
+row() {
+  local out="" value
+  for value in "$@"; do out+="$(cell "$value"),"; done
+  printf '  %s\n' "${out%,}"
+}
+
+change() { CHANGES+=("$1$SEP$2"); }
+problem() { PROBLEMS+=("$1$SEP$2$SEP$3"); }
+skill_row() { SKILL_ROWS+=("$1$SEP$(tilde "$2")$SEP$3$SEP$(tilde "${4:--}")"); }
+
+usage_error() {
+  printf 'error: %s\n' "$1"
+  printf 'help: %s\n' "$2"
+  exit 2
+}
+
+help_text() {
+  case ${1:-} in
+    install)
+      cat <<'EOF'
+usage: gopher install [--check] [--force] [--config <path>]
+Bring this machine to what config.json describes: rules, skills, the gopher link and tools.
+flags:
+  --check          list what would change, change nothing
+  --force          replace an instruction file or link gopher did not write, keeping it as <file>.gopher-bak
+  --config <path>  config file (default: config.json beside this program)
+examples:
+  gopher install --check
+  gopher install
+  gopher install --force
+EOF
+      ;;
+    update)
+      cat <<'EOF'
+usage: gopher update [--check] [--force] [--config <path>]
+Pull the newest gopher-agents, then install, then run each installed tool's update command.
+flags:
+  --check          list what install would change at the current commit, pull nothing
+  --force          as in install
+  --config <path>  config file (default: config.json beside this program)
+examples:
+  gopher update
+  gopher update --check
+EOF
+      ;;
+    draft)
+      cat <<'EOF'
+usage: gopher draft <name> [--config <path>]
+Start a skill in drafts/<name>/, which git ignores, and link it on this machine so agents here can try it.
+An existing draft is linked again and left as it is.
+examples:
+  gopher draft release-notes
+EOF
+      ;;
+    ship)
+      cat <<'EOF'
+usage: gopher ship <name> [--yes] [--config <path>]
+Move a finished draft from drafts/<name>/ to skills/<name>/, where git tracks it for every workstation.
+Without --yes it only reports whether the draft is ready.
+flags:
+  --yes  move it; pass this only after the user has said the skill is ready to ship
+examples:
+  gopher ship release-notes
+  gopher ship release-notes --yes
+EOF
+      ;;
+    skills)
+      cat <<'EOF'
+usage: gopher skills [--config <path>]
+List every skill and draft in this repo with its state on this machine.
+states:
+  linked   this machine reads gopher's copy
+  draft    this machine reads the work in progress in drafts/
+  yielded  another owner already holds that name, so gopher leaves it alone
+  skipped  config.json names it in skills.skip
+  missing  gopher install would link it
+examples:
+  gopher skills
+EOF
+      ;;
+    *)
+      cat <<'EOF'
+usage: gopher [command] [flags]
+commands:
+  (none)   this machine's state against config.json
+  install  bring this machine to what config.json describes
+  update   pull the newest gopher-agents, install, update tools
+  skills   list every skill and draft with its state on this machine
+  draft    start a skill in drafts/, outside version control
+  ship     move a finished draft into skills/
+flags:
+  --config <path>  config file (default: config.json beside this program)
+  --help, -h       help for a command
+  --version, -v    print the version
+examples:
+  gopher
+  gopher install --check
+  gopher update
+  gopher draft <name>
+EOF
+      ;;
+  esac
+}
+
+parse_args() {
+  local want_help=""
+  while [ $# -gt 0 ]; do
+    case $1 in
+      -h | --help) want_help=1 ;;
+      --config)
+        [ $# -ge 2 ] || usage_error "--config needs a path" "gopher ${COMMAND:+$COMMAND }--config <path>"
+        CONFIG=$2
+        shift
+        ;;
+      --check) CHECK=1 ;;
+      --force) FORCE=1 ;;
+      --yes) YES=1 ;;
+      -*) usage_error "unknown flag $1" "valid flags: --check, --force, --yes, --config <path>, --help" ;;
+      *)
+        if [ -z "$COMMAND" ]; then
+          case $1 in
+            install | update | skills | draft | ship | help) COMMAND=$1 ;;
+            *) usage_error "unknown command $1" "valid commands: install, update, skills, draft, ship (bare \`gopher\` shows this machine's state)" ;;
+          esac
+        elif [ -z "$NAME" ] && { [ "$COMMAND" = draft ] || [ "$COMMAND" = ship ]; }; then
+          NAME=$1
+        else
+          usage_error "unexpected argument $1" "gopher $COMMAND --help lists what it takes"
+        fi
+        ;;
+    esac
+    shift
+  done
+  if [ -n "$want_help" ] || [ "$COMMAND" = help ]; then
+    help_text "$([ "$COMMAND" = help ] || echo "$COMMAND")"
+    exit 0
+  fi
+  case $COMMAND in
+    install | update) ;;
+    *) [ -z "$CHECK$FORCE" ] || usage_error "--check and --force belong to install and update" "gopher install --check" ;;
+  esac
+  [ -z "$YES" ] || [ "$COMMAND" = ship ] || usage_error "--yes belongs to ship" "gopher ship <name> --yes"
+  case $COMMAND in
+    draft | ship)
+      [ -n "$NAME" ] || usage_error "$COMMAND needs a skill name" "gopher $COMMAND <name>"
+      [[ $NAME =~ ^[a-z0-9][a-z0-9-]*$ ]] || usage_error "a skill name is lowercase letters, digits and dashes, and \"$NAME\" is not" "gopher $COMMAND my-skill"
+      ;;
+  esac
+}
+
+load_config() {
+  command -v python3 >/dev/null || { printf 'error: python3 is missing, and gopher reads config.json with it\nhelp: install python3, then run gopher again\n'; exit 1; }
+  command -v git >/dev/null || { printf 'error: git is missing\nhelp: install git, then run gopher again\n'; exit 1; }
+  if [ ! -f "$CONFIG" ]; then
+    printf 'error: no config at %s\n' "$(tilde "$CONFIG")"
+    printf 'help[2]:\n'
+    printf '  Run `cp %s %s`, then set "mode" in it\n' "$(tilde "$REPO/config.example.json")" "$(tilde "$CONFIG")"
+    printf '  "base" makes gopher the machine'"'"'s instruction files; "kit" appends it after the kits a kit-core machine already lists\n'
+    exit 1
+  fi
+  local assignments
+  assignments=$(python3 - "$CONFIG" <<'PY'
+import json, os, shlex, sys
+
+def fail(message):
+    print("CONFIG_ERROR=" + shlex.quote(message))
+    sys.exit(0)
+
+try:
+    with open(sys.argv[1]) as handle:
+        config = json.load(handle)
+except ValueError as error:
+    fail("config is not valid JSON: %s" % error)
+
+known = {
+    "": {"mode", "rules", "skills", "kit", "bin", "tools"},
+    "rules": {"file", "links", "skip"},
+    "skills": {"dirs", "skip"},
+    "kit": {"name", "url"},
+    "tool": {"name", "check", "install", "update"},
+}
+
+def check_keys(table, where, kind):
+    if not isinstance(table, dict):
+        fail('"%s" must be an object' % where)
+    unknown = sorted(set(table) - known[kind])
+    if unknown:
+        fail('unknown key "%s" in %s; valid keys: %s' % (unknown[0], where or "the config", ", ".join(sorted(known[kind]))))
+
+def strings(value, where):
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        fail('"%s" must be a list of strings' % where)
+    return value
+
+def path(value, where):
+    if not isinstance(value, str) or not value:
+        fail('"%s" must be a path' % where)
+    return os.path.abspath(os.path.expanduser(value))
+
+check_keys(config, "", "")
+mode = config.get("mode")
+if mode not in ("base", "kit"):
+    fail('"mode" must be "base" or "kit"')
+rules = config.get("rules", {})
+skills = config.get("skills", {})
+kit = config.get("kit", {})
+check_keys(rules, "rules", "rules")
+check_keys(skills, "skills", "skills")
+check_keys(kit, "kit", "kit")
+if mode == "kit" and not kit.get("url"):
+    fail('"kit.url" is required in kit mode: the git url kit-core clones gopher-agents from')
+tools = config.get("tools", [])
+if not isinstance(tools, list):
+    fail('"tools" must be a list')
+for tool in tools:
+    check_keys(tool, "a tools entry", "tool")
+    for key in ("name", "check", "install"):
+        if not isinstance(tool.get(key), str) or not tool[key]:
+            fail('every tools entry needs "%s"' % key)
+
+def emit(name, value):
+    print("%s=%s" % (name, shlex.quote(value)))
+
+def emit_list(name, values):
+    print("%s=(%s)" % (name, " ".join(shlex.quote(value) for value in values)))
+
+emit("MODE", mode)
+emit("RULES_FILE", path(rules.get("file", "~/AGENTS.md"), "rules.file"))
+emit_list("RULES_LINKS", [path(item, "rules.links") for item in strings(rules.get("links", []), "rules.links")])
+emit_list("RULES_SKIP", strings(rules.get("skip", []), "rules.skip"))
+emit_list("SKILLS_DIRS", [path(item, "skills.dirs") for item in strings(skills.get("dirs", ["~/.agents/skills"]), "skills.dirs")])
+emit_list("SKILLS_SKIP", strings(skills.get("skip", []), "skills.skip"))
+emit("KIT_NAME", kit.get("name", "gopher"))
+emit("KIT_URL", kit.get("url", ""))
+emit("BIN", path(config["bin"], "bin") if config.get("bin") else "")
+emit_list("TOOL_NAMES", [tool["name"] for tool in tools])
+emit_list("TOOL_CHECKS", [tool["check"] for tool in tools])
+emit_list("TOOL_INSTALLS", [tool["install"] for tool in tools])
+emit_list("TOOL_UPDATES", [tool.get("update", "") for tool in tools])
+PY
+  ) || { printf 'error: could not read %s\nhelp: check the file is readable JSON\n' "$(tilde "$CONFIG")"; exit 1; }
+  eval "$assignments"
+  if [ -n "${CONFIG_ERROR:-}" ]; then
+    printf 'error: %s: %s\n' "$(tilde "$CONFIG")" "$CONFIG_ERROR"
+    printf 'help: %s shows every key\n' "$(tilde "$REPO/config.example.json")"
+    exit 1
+  fi
+}
+
+in_list() {
+  local needle=$1 item
+  shift
+  for item in "$@"; do [ "$item" = "$needle" ] && return 0; done
+  return 1
+}
+
+# A foreign file or link is one gopher did not write: it is replaced only under --force, and kept beside itself.
+replace_foreign() {
+  local path=$1 why=$2
+  if [ -z "$FORCE" ]; then
+    problem "$(tilde "$path")" "$why" "gopher install --force keeps it as $(tilde "$path").gopher-bak and replaces it"
+    return 1
+  fi
+  change "$(tilde "$path")" "moved to $(tilde "$path").gopher-bak"
+  [ -n "$CHECK" ] || mv -f "$path" "$path.gopher-bak"
+}
+
+ensure_link() {
+  local link=$1 target=$2
+  if [ -L "$link" ] && [ "$(readlink "$link")" = "$target" ]; then return 0; fi
+  if [ -e "$link" ] || [ -L "$link" ]; then
+    replace_foreign "$link" "exists and does not link to $(tilde "$target")" || return 0
+  fi
+  change "$(tilde "$link")" "linked to $(tilde "$target")"
+  [ -n "$CHECK" ] && return 0
+  mkdir -p "$(dirname "$link")" && ln -s "$target" "$link"
+}
+
+fragments() {
+  local dir=$1 file
+  for file in "$dir"/agents/*.md; do
+    [ -f "$file" ] || continue
+    in_list "$(basename "$file")" ${RULES_SKIP[@]+"${RULES_SKIP[@]}"} || printf '%s\n' "$file"
+  done
+}
+
+plan_base_rules() {
+  local files rendered file first=1 written
+  files=$(fragments "$REPO")
+  [ -n "$files" ] || return 0
+  rendered=$(mktemp "${TMPDIR:-/tmp}/gopher-rules.XXXXXX")
+  while IFS= read -r file; do
+    [ -n "$first" ] || printf '\n' >> "$rendered"
+    first=
+    cat "$file" >> "$rendered"
+  done <<< "$files"
+
+  if [ -L "$RULES_FILE" ]; then
+    replace_foreign "$RULES_FILE" "is a link gopher did not make" || { rm -f "$rendered"; return 0; }
+  elif [ -f "$RULES_FILE" ] && ! cmp -s "$rendered" "$RULES_FILE"; then
+    written=$(cat "$STATE_DIR/rules.sha" 2>/dev/null)
+    if [ "$(git hash-object "$RULES_FILE")" != "$written" ]; then
+      replace_foreign "$RULES_FILE" "was not written by gopher, or changed since" || { rm -f "$rendered"; return 0; }
+    fi
+  fi
+  if ! cmp -s "$rendered" "$RULES_FILE" 2>/dev/null || [ -L "$RULES_FILE" ]; then
+    change "$(tilde "$RULES_FILE")" "rendered from agents/"
+    if [ -z "$CHECK" ]; then
+      mkdir -p "$(dirname "$RULES_FILE")" "$STATE_DIR"
+      cp "$rendered" "$RULES_FILE"
+      git hash-object "$RULES_FILE" > "$STATE_DIR/rules.sha"
+    fi
+  fi
+  rm -f "$rendered"
+  local link
+  for link in ${RULES_LINKS[@]+"${RULES_LINKS[@]}"}; do ensure_link "$link" "$RULES_FILE"; done
+}
+
+skill_names() {
+  local dir=$1 skill
+  for skill in "$dir"/skills/*/; do
+    skill=${skill%/}
+    [ -f "$skill/SKILL.md" ] && basename "$skill"
+  done
+}
+
+# holder <entry> <own skill dir>: prints who holds a skill name when it is not gopher's own copy.
+holder() {
+  local entry=$1 own=$2
+  if [ -L "$entry" ]; then
+    [ -e "$entry" ] || { case $(readlink "$entry") in "$own") return 1 ;; esac; readlink "$entry"; return 0; }
+    [ "$(phys "$entry")" = "$(phys "$own")" ] && return 1
+    phys "$entry"
+    return 0
+  fi
+  [ -e "$entry" ] || return 1
+  [ "$(phys "$entry")" = "$(phys "$own")" ] && return 1
+  printf '%s\n' "$entry"
+}
+
+plan_base_skills() {
+  local dir name entry held
+  for dir in ${SKILLS_DIRS[@]+"${SKILLS_DIRS[@]}"}; do
+    while IFS= read -r name; do
+      [ -n "$name" ] || continue
+      entry=$dir/$name
+      if in_list "$name" ${SKILLS_SKIP[@]+"${SKILLS_SKIP[@]}"}; then
+        skill_row "$name" "$dir" skipped
+        if [ -L "$entry" ] && [ "$(readlink "$entry")" = "$REPO/skills/$name" ]; then
+          change "skill $name" "unlinked from $(tilde "$dir")"
+          [ -n "$CHECK" ] || rm -f "$entry"
+        fi
+      elif held=$(holder "$entry" "$REPO/skills/$name"); then
+        skill_row "$name" "$dir" yielded "$held"
+      elif [ -e "$entry" ]; then
+        skill_row "$name" "$dir" linked
+      else
+        skill_row "$name" "$dir" "$([ -n "$CHECK" ] && echo missing || echo linked)"
+        change "skill $name" "linked into $(tilde "$dir")"
+        [ -n "$CHECK" ] || { mkdir -p "$dir" && rm -f "$entry" && ln -s "$REPO/skills/$name" "$entry"; }
+      fi
+    done <<< "$(skill_names "$REPO")"
+    for entry in "$dir"/*; do
+      [ -L "$entry" ] || continue
+      case $(readlink "$entry") in
+        "$REPO"/skills/*)
+          if [ ! -e "$entry" ]; then
+            change "skill $(basename "$entry")" "unlinked from $(tilde "$dir"), no longer in the repo"
+            [ -n "$CHECK" ] || rm -f "$entry"
+          fi
+          ;;
+      esac
+    done
+  done
+}
+
+draft_dirs() {
+  if [ "$MODE" = kit ]; then printf '%s\n' "$HOME/.agents/skills"; return; fi
+  local dir
+  for dir in ${SKILLS_DIRS[@]+"${SKILLS_DIRS[@]}"}; do printf '%s\n' "$dir"; done
+}
+
+# Runs before the skills are planned: a link to a draft that shipped or was deleted must not read as another owner's entry.
+unlink_gone_drafts() {
+  local dir entry
+  while IFS= read -r dir; do
+    for entry in "$dir"/*; do
+      [ -L "$entry" ] && [ ! -e "$entry" ] || continue
+      case $(readlink "$entry") in
+        "$REPO"/drafts/*)
+          change "draft $(basename "$entry")" "unlinked from $(tilde "$dir"), no longer in drafts/"
+          [ -n "$CHECK" ] || rm -f "$entry"
+          ;;
+      esac
+    done
+  done <<< "$(draft_dirs)"
+}
+
+plan_drafts() {
+  local dir draft name entry held
+  while IFS= read -r dir; do
+    [ -n "$dir" ] || continue
+    for draft in "$REPO"/drafts/*/; do
+      draft=${draft%/}
+      [ -f "$draft/SKILL.md" ] || continue
+      name=$(basename "$draft")
+      entry=$dir/$name
+      if [ -e "$REPO/skills/$name" ]; then
+        problem "draft $name" "a shipped skill already has that name" "rename or remove $(tilde "$draft")"
+      elif held=$(holder "$entry" "$draft"); then
+        skill_row "$name" "$dir" yielded "$held"
+      elif [ -e "$entry" ]; then
+        skill_row "$name" "$dir" draft
+      else
+        skill_row "$name" "$dir" draft
+        change "draft $name" "linked into $(tilde "$dir")"
+        [ -n "$CHECK" ] || { mkdir -p "$dir" && rm -f "$entry" && ln -s "$draft" "$entry"; }
+      fi
+    done
+  done <<< "$(draft_dirs)"
+}
+
+frontmatter() {
+  [ "$(head -1 "$1" 2>/dev/null)" = "---" ] || return 0
+  sed -n "2,/^---\$/s/^$2:[[:space:]]*//p" "$1" | head -1
+}
+
+ship() {
+  local dir=$REPO/drafts/$NAME file description failed="" checks=()
+  file=$dir/SKILL.md
+  if [ ! -d "$dir" ]; then
+    printf 'error: no draft named %s in %s\n' "$NAME" "$(tilde "$REPO/drafts")"
+    printf 'help[2]:\n  Run `gopher skills` to see the drafts on this machine\n  Run `gopher draft %s` to start it\n' "$NAME"
+    exit 1
+  fi
+  verdict() {
+    if [ "$2" = ok ]; then checks+=("$1${SEP}ok"); else checks+=("$1$SEP$2"); failed=1; fi
+  }
+  description=$(frontmatter "$file" description)
+  verdict "has SKILL.md" "$([ -f "$file" ] && echo ok || echo "missing, add $(tilde "$file")")"
+  verdict "frontmatter name is $NAME" "$([ "$(frontmatter "$file" name)" = "$NAME" ] && echo ok || echo "set name: $NAME in the frontmatter")"
+  verdict "description says when to use it" "$(case $description in "" | TODO*) echo "write the description in the frontmatter" ;; *) echo ok ;; esac)"
+  verdict "name is free in skills/" "$([ ! -e "$REPO/skills/$NAME" ] && echo ok || echo "skills/$NAME exists, rename the draft")"
+
+  printf 'draft: %s\n' "$NAME"
+  printf 'path: %s\n' "$(tilde "$dir")"
+  printf 'files: %d\n' "$(find "$dir" -type f | wc -l | tr -d ' ')"
+  printf 'description: %s\n' "$(cell "${description:0:300}")"
+  print_table checks check,result "" "${checks[@]}"
+  if [ -n "$failed" ]; then
+    printf 'help[1]:\n  Fix each failed check, then run `gopher ship %s` again\n' "$NAME"
+    exit 1
+  fi
+  if [ -z "$YES" ]; then
+    printf 'help[1]:\n  Ask the user whether %s is ready for every workstation; once they say yes, run `gopher ship %s --yes`\n' "$NAME" "$NAME"
+    exit 0
+  fi
+  mv "$dir" "$REPO/skills/$NAME"
+  plan
+  printf 'shipped: %s\n' "$(tilde "$REPO/skills/$NAME")"
+  print_table changed item,change "0, this machine matches the config" ${CHANGES[@]+"${CHANGES[@]}"}
+  print_problems
+  printf 'help[2]:\n'
+  printf '  Run `git -C %s add skills/%s && git -C %s commit -m "Add the %s skill" && git -C %s push` to publish it\n' "$(tilde "$REPO")" "$NAME" "$(tilde "$REPO")" "$NAME" "$(tilde "$REPO")"
+  if [ "$MODE" = kit ]; then
+    printf '  After the push, run `gopher update` on every workstation, this one included: its kit clone gets the skill from the remote\n'
+  else
+    printf '  After the push, run `gopher update` on every other workstation\n'
+  fi
+}
+
+start_draft() {
+  local dir=$REPO/drafts/$NAME
+  if [ -e "$REPO/skills/$NAME" ]; then
+    printf 'error: %s is already a shipped skill\nhelp: edit %s, or pick another name\n' "$NAME" "$(tilde "$REPO/skills/$NAME/SKILL.md")"
+    exit 1
+  fi
+  if [ -f "$dir/SKILL.md" ]; then
+    printf 'draft: %s already exists (no-op)\n' "$NAME"
+  else
+    mkdir -p "$dir"
+    printf -- '---\nname: %s\ndescription: TODO what this skill does and when to use it, written as a trigger.\n---\n\n# %s\n' "$NAME" "$NAME" > "$dir/SKILL.md"
+    printf 'draft: created %s\n' "$NAME"
+  fi
+  plan
+  printf 'path: %s\n' "$(tilde "$dir/SKILL.md")"
+  print_table changed item,change "0, already linked" ${CHANGES[@]+"${CHANGES[@]}"}
+  print_problems
+  printf 'help[2]:\n  Write the skill in that file; git ignores drafts/, so nothing is pushed\n  Run `gopher ship %s` to check whether it is ready to ship\n' "$NAME"
+}
+
+machine_kits() {
+  python3 - "$MACHINE_FILE" "$KIT_NAME" "$KIT_URL" "$1" <<'PY'
+import re, sys
+
+path, name, url, action = sys.argv[1:5]
+text = open(path).read()
+block = re.search(r"^kits\s*=\s*\[(.*?)^\]", text, re.S | re.M)
+if not block:
+    print("unreadable")
+    sys.exit(0)
+names = re.findall(r'name\s*=\s*"([^"]+)"', block.group(1))
+if action == "state":
+    print("missing" if name not in names else "last" if names[-1] == name else "not-last")
+elif name not in names:
+    body = block.group(1).rstrip()
+    if body and not body.endswith(","):
+        body += ","
+    entry = '%s\n  { name = "%s", url = "%s" },\n' % (body, name, url)
+    open(path, "w").write(text[: block.start(1)] + entry + text[block.end(1):])
+PY
+}
+
+kit_workspace() {
+  if [ -n "${WORKSPACE:-}" ]; then printf '%s\n' "$WORKSPACE"; return; fi
+  local value
+  value=$(sed -n 's/^workspace[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' "$MACHINE_FILE" | head -1)
+  case $value in "~"*) value=$HOME${value#"~"} ;; esac
+  printf '%s\n' "$value"
+}
+
+# The kit clone leaves out what this machine yields or skips, so kit-core never links or renders it.
+sparse_patterns() {
+  local name
+  [ ${#KIT_EXCLUDED[@]} -eq 0 ] && return 0
+  printf '/*\n'
+  for name in "${KIT_EXCLUDED[@]}"; do printf '!/%s\n' "$name"; done
+}
+
+apply_sparse() {
+  local clone=$1 want have
+  want=$(sparse_patterns)
+  have=$(git -C "$clone" sparse-checkout list 2>/dev/null)
+  [ "$(git -C "$clone" config --get core.sparseCheckout)" = true ] || have=
+  [ "$want" = "$have" ] && return 0
+  change "kit clone" "left out ${#KIT_EXCLUDED[@]} yielded or skipped paths"
+  [ -n "$CHECK" ] && return 0
+  if [ -z "$want" ]; then
+    git -C "$clone" sparse-checkout disable >&2
+  else
+    printf '%s\n' "$want" | git -C "$clone" sparse-checkout set --no-cone --stdin >&2
+  fi
+}
+
+kit_tree() {
+  local clone=$1 dir=$2
+  if [ -d "$clone/.git" ] && git -C "$clone" rev-parse -q --verify HEAD >/dev/null 2>&1; then
+    git -C "$clone" ls-tree --name-only "HEAD:$dir" 2>/dev/null
+  else
+    ls "$REPO/$dir" 2>/dev/null
+  fi
+}
+
+kit_exclusions() {
+  local clone=$1 name held
+  KIT_EXCLUDED=()
+  SKILL_ROWS=()
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    in_list "$name" ${RULES_SKIP[@]+"${RULES_SKIP[@]}"} && KIT_EXCLUDED+=("agents/$name")
+  done <<< "$(kit_tree "$clone" agents)"
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    case $name in *.*) continue ;; esac
+    if in_list "$name" ${SKILLS_SKIP[@]+"${SKILLS_SKIP[@]}"}; then
+      KIT_EXCLUDED+=("skills/$name/")
+      skill_row "$name" "$KIT_SKILLS_DIR" skipped
+    elif held=$(holder "$KIT_SKILLS_DIR/$name" "$clone/skills/$name"); then
+      KIT_EXCLUDED+=("skills/$name/")
+      skill_row "$name" "$KIT_SKILLS_DIR" yielded "$held"
+    elif [ -e "$KIT_SKILLS_DIR/$name" ]; then
+      skill_row "$name" "$KIT_SKILLS_DIR" linked
+    else
+      skill_row "$name" "$KIT_SKILLS_DIR" missing
+      KIT_STALE=1
+    fi
+  done <<< "$(kit_tree "$clone" skills)"
+}
+
+run_kit() {
+  local label=$1
+  shift
+  if ! kit "$@" >&2; then
+    problem "kit $*" "failed" "run \`kit $*\` and act on the fix it names"
+    return 1
+  fi
+  change "kit $1" "$label"
+}
+
+plan_kit() {
+  local workspace clone state shadowed name
+  KIT_SKILLS_DIR=$HOME/.agents/skills
+  KIT_STALE=
+  if ! command -v kit >/dev/null || [ ! -f "$MACHINE_FILE" ]; then
+    problem "kit-core" "kit mode needs kit-core, and \`kit\` or $(tilde "$MACHINE_FILE") is missing" "install kit-core first, or set \"mode\" to \"base\" in $(tilde "$CONFIG")"
+    return 0
+  fi
+  workspace=$(kit_workspace)
+  [ -n "$workspace" ] || { problem "$(tilde "$MACHINE_FILE")" "names no workspace" "set workspace in it, as kit-core's README says"; return 0; }
+  clone=$workspace/kits/$KIT_NAME
+
+  if [ ! -d "$clone/.git" ]; then
+    if [ -e "$clone" ]; then
+      problem "$(tilde "$clone")" "exists and is not a git clone" "move it away, then run gopher install"
+      return 0
+    fi
+    change "kit clone" "cloned to $(tilde "$clone")"
+    KIT_STALE=1
+    if [ -z "$CHECK" ]; then
+      mkdir -p "$workspace/kits"
+      if ! git clone -q --no-checkout "$KIT_URL" "$clone" >&2; then
+        problem "kit clone" "could not clone $KIT_URL" "check this machine can reach that url, then run gopher install"
+        return 0
+      fi
+      kit_exclusions "$clone"
+      apply_sparse "$clone"
+      git -C "$clone" checkout -q >&2
+    fi
+  fi
+  kit_exclusions "$clone"
+  [ -d "$clone/.git" ] && apply_sparse "$clone"
+
+  state=$(machine_kits state)
+  case $state in
+    missing)
+      change "$(tilde "$MACHINE_FILE")" "added kit $KIT_NAME last"
+      KIT_STALE=1
+      [ -n "$CHECK" ] || machine_kits add
+      ;;
+    not-last) problem "$(tilde "$MACHINE_FILE")" "kit $KIT_NAME is not the last kit, so a later kit's rules are read after it" "move its line to the end of kits" ;;
+    unreadable) problem "$(tilde "$MACHINE_FILE")" "has no kits list gopher can read" "add { name = \"$KIT_NAME\", url = \"$KIT_URL\" } as the last entry of kits"; return 0 ;;
+  esac
+
+  kit skills --verify >/dev/null 2>&1 || KIT_STALE=1
+  kit render --verify agents >/dev/null 2>&1 || KIT_STALE=1
+  [ -n "$KIT_STALE" ] || return 0
+  if [ -n "$CHECK" ]; then
+    change "kit skills" "would link the skills"
+    change "kit render" "would render the rules"
+    return 0
+  fi
+  run_kit "linked the skills" skills || return 0
+  shadowed=$(kit skills --shadows 2>/dev/null | sed -n "s/^\([^:]*\): $KIT_NAME shadows .*/\1/p")
+  if [ -n "$shadowed" ]; then
+    while IFS= read -r name; do
+      KIT_EXCLUDED+=("skills/$name/")
+      change "skill $name" "yielded to the kit it shadowed"
+    done <<< "$shadowed"
+    apply_sparse "$clone"
+    run_kit "linked the skills again" skills || return 0
+  fi
+  run_kit "rendered the rules" render || return 0
+  kit_exclusions "$clone"
+}
+
+plan_tools() {
+  local i name
+  for i in "${!TOOL_NAMES[@]}"; do
+    name=${TOOL_NAMES[$i]}
+    if command -v "${TOOL_CHECKS[$i]}" >/dev/null 2>&1; then
+      if [ "$COMMAND" = update ] && [ -z "$CHECK" ] && [ -n "${TOOL_UPDATES[$i]}" ]; then
+        if bash -c "${TOOL_UPDATES[$i]}" >&2; then
+          change "tool $name" "ran its update command"
+        else
+          problem "tool $name" "its update command failed" "run it by hand: ${TOOL_UPDATES[$i]}"
+        fi
+      fi
+      continue
+    fi
+    if [ -n "$CHECK" ]; then
+      change "tool $name" "installed"
+    elif bash -c "${TOOL_INSTALLS[$i]}" >&2 && command -v "${TOOL_CHECKS[$i]}" >/dev/null 2>&1; then
+      change "tool $name" "installed"
+    else
+      problem "tool $name" "its install command did not put \`${TOOL_CHECKS[$i]}\` on PATH" "run it by hand: ${TOOL_INSTALLS[$i]}"
+    fi
+  done
+}
+
+plan() {
+  unlink_gone_drafts
+  if [ "$MODE" = kit ]; then
+    plan_kit
+  else
+    plan_base_rules
+    plan_base_skills
+  fi
+  plan_drafts
+  [ -z "$BIN" ] || ensure_link "$BIN" "$REPO/gopher"
+  plan_tools
+}
+
+pull() {
+  local dir=$REPO before after
+  if [ "$MODE" = kit ] && [ -f "$MACHINE_FILE" ]; then dir=$(kit_workspace)/kits/$KIT_NAME; fi
+  [ -d "$dir/.git" ] || return 0
+  git -C "$dir" rev-parse -q --verify '@{upstream}' >/dev/null 2>&1 || return 0
+  before=$(git -C "$dir" rev-parse --short HEAD)
+  if ! git -C "$dir" pull -q --ff-only >&2; then
+    problem "$(tilde "$dir")" "could not fast-forward from its upstream" "commit or discard local changes there, then run gopher update"
+    return 0
+  fi
+  after=$(git -C "$dir" rev-parse --short HEAD)
+  [ "$before" = "$after" ] || change "$(tilde "$dir")" "pulled $before -> $after"
+}
+
+print_table() {
+  local title=$1 header=$2 empty=$3 line
+  shift 3
+  if [ $# -eq 0 ]; then
+    printf '%s: %s\n' "$title" "$empty"
+    return
+  fi
+  printf '%s[%d]{%s}:\n' "$title" $# "$header"
+  for line in "$@"; do
+    IFS=$SEP read -r -a cells <<< "$line"
+    row "${cells[@]}"
+  done
+}
+
+count_skills() {
+  local state=$1 line n=0
+  for line in ${SKILL_ROWS[@]+"${SKILL_ROWS[@]}"}; do
+    IFS=$SEP read -r _ _ got _ <<< "$line"
+    [ "$got" = "$state" ] && n=$((n + 1))
+  done
+  printf '%d' "$n"
+}
+
+print_problems() {
+  [ ${#PROBLEMS[@]} -eq 0 ] || print_table problems item,problem,fix "" "${PROBLEMS[@]}"
+}
+
+main() {
+  parse_args "$@"
+  load_config
+
+  case $COMMAND in
+    "")
+      CHECK=1
+      plan
+      printf 'bin: %s\n' "$(tilde "$REPO/gopher")"
+      printf 'description: Installs and updates my agent rules, skills and tools on this machine from one config\n'
+      printf 'version: %s\n' "$VERSION"
+      printf 'config: %s\n' "$(tilde "$CONFIG")"
+      printf 'mode: %s\n' "$MODE"
+      printf 'skills: %d linked, %d yielded, %d skipped, %d missing, %d draft\n' "$(count_skills linked)" "$(count_skills yielded)" "$(count_skills skipped)" "$(count_skills missing)" "$(count_skills draft)"
+      print_table pending item,change "0, this machine matches the config" ${CHANGES[@]+"${CHANGES[@]}"}
+      print_problems
+      printf 'help[3]:\n'
+      if [ ${#CHANGES[@]} -gt 0 ]; then
+        printf '  Run `gopher install` to make the pending changes\n'
+      else
+        printf '  Run `gopher update` to pull the newest gopher-agents and apply it\n'
+      fi
+      printf '  Run `gopher skills` to see which skills this machine yields, and to whom\n'
+      printf '  Run `gopher draft <name>` to start a new skill outside version control\n'
+      ;;
+    skills)
+      CHECK=1
+      plan
+      print_table skills skill,dir,state,held_by "0 skills in $(tilde "$REPO/skills")" ${SKILL_ROWS[@]+"${SKILL_ROWS[@]}"}
+      if [ "$(count_skills yielded)" -gt 0 ]; then
+        printf 'help[1]:\n  To take a yielded skill over, remove the entry in held_by, then run `gopher install`\n'
+      fi
+      ;;
+    draft) start_draft ;;
+    ship) ship ;;
+    install | update)
+      [ "$COMMAND" = update ] && [ -z "$CHECK" ] && pull
+      plan
+      printf 'mode: %s\n' "$MODE"
+      print_table "$([ -n "$CHECK" ] && echo pending || echo changed)" item,change "0, this machine matches the config" ${CHANGES[@]+"${CHANGES[@]}"}
+      print_problems
+      if [ -n "$CHECK" ] && [ ${#CHANGES[@]} -gt 0 ]; then
+        printf 'help[1]:\n  Run `gopher %s` to make these changes\n' "$COMMAND"
+      fi
+      ;;
+  esac
+  [ ${#PROBLEMS[@]} -eq 0 ]
+}
+
+main "$@"

@@ -1,0 +1,176 @@
+#!/usr/bin/env bash
+# Runs gopher against a throwaway HOME: base mode, then kit mode with a stand-in `kit`.
+set -o pipefail
+REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
+BOX=$(mktemp -d "${TMPDIR:-/tmp}/gopher-test.XXXXXX")
+trap 'rm -rf "$BOX"' EXIT
+FAILED=0
+
+check() {
+  local label=$1
+  shift
+  if "$@"; then printf 'ok    %s\n' "$label"; else printf 'FAIL  %s\n' "$label"; FAILED=1; fi
+}
+# shellcheck disable=SC2329
+has() { printf '%s' "$OUT" | grep -q -- "$1"; }
+run() { OUT=$(HOME=$HOME_BOX XDG_STATE_HOME=$HOME_BOX/.state WORKSPACE='' PATH=$PATH_BOX "$SRC/gopher" "$@" 2>"$BOX/stderr"); CODE=$?; }
+
+SRC=$BOX/src
+git init -q -b main "$SRC"
+cp -R "$REPO/gopher" "$REPO/.gitignore" "$REPO/agents" "$REPO/skills" "$SRC/"
+PATH_BOX=$PATH
+
+# --- base mode
+HOME_BOX=$BOX/home-base
+mkdir -p "$HOME_BOX/.agents/skills/tdd"
+echo mine > "$HOME_BOX/.agents/skills/tdd/SKILL.md"
+
+run
+check "no config: exit 1 names the cp" test "$CODE" = 1 -a -n "$(printf '%s' "$OUT" | grep 'config.example.json')"
+
+cat > "$SRC/config.json" <<JSON
+{"mode": "base",
+ "rules": {"links": ["~/.claude/CLAUDE.md"]},
+ "skills": {"dirs": ["~/.agents/skills"], "skip": ["research"]},
+ "bin": "~/.local/bin/gopher",
+ "tools": [{"name": "shell", "check": "sh", "install": "false"},
+           {"name": "ghost", "check": "gopher-no-such-tool", "install": "true"}]}
+JSON
+
+run --version; check "--version prints the version" test "$OUT" = "$(sed -n 's/^VERSION=//p' "$SRC/gopher")"
+run install --frce; check "unknown flag: exit 2" test "$CODE" = 2
+run bogus; check "unknown command: exit 2" test "$CODE" = 2
+run install --help; check "help: exit 0" test "$CODE" = 0
+
+run install --check
+check "check: lists pending" has 'pending\['
+check "check: writes nothing" test ! -e "$HOME_BOX/AGENTS.md"
+
+run install
+check "install: renders rules" grep -q 'Working habits' "$HOME_BOX/AGENTS.md"
+check "install: links the harness file" test "$(readlink "$HOME_BOX/.claude/CLAUDE.md")" = "$HOME_BOX/AGENTS.md"
+check "install: links a skill" test "$(readlink "$HOME_BOX/.agents/skills/deslop")" = "$SRC/skills/deslop"
+check "install: yields a held skill" grep -q mine "$HOME_BOX/.agents/skills/tdd/SKILL.md"
+check "install: skips a skipped skill" test ! -e "$HOME_BOX/.agents/skills/research"
+check "install: links gopher" test -x "$HOME_BOX/.local/bin/gopher"
+check "install: failed tool is a problem, exit 1" test "$CODE" = 1
+check "install: names the failed tool" has 'tool ghost'
+
+sed -i.bak '/ghost/d; s/"install": "false"},/"install": "false"}]}/' "$SRC/config.json"
+run install
+check "second install: no changes, exit 0" test "$CODE" = 0 -a -n "$(printf '%s' "$OUT" | grep 'changed: 0')"
+run
+check "home view: matches the config" has 'pending: 0'
+run skills
+check "skills: shows the yield" has 'tdd,.*yielded'
+
+echo "edited by hand" >> "$HOME_BOX/AGENTS.md"
+echo "- A new rule." >> "$SRC/agents/10-habits.md"
+run install
+check "hand-edited rules: refused" test "$CODE" = 1
+check "hand-edited rules: kept" grep -q 'edited by hand' "$HOME_BOX/AGENTS.md"
+run install --force
+check "force: replaces and keeps a backup" test "$CODE" = 0 -a -f "$HOME_BOX/AGENTS.md.gopher-bak"
+check "force: new rule rendered" grep -q 'A new rule' "$HOME_BOX/AGENTS.md"
+
+rm -rf "$SRC/skills/prototype"
+run install
+check "removed skill: unlinked" test ! -L "$HOME_BOX/.agents/skills/prototype"
+
+run draft Bad_Name; check "draft: bad name is a usage error" test "$CODE" = 2
+run draft notes
+check "draft: scaffolds in drafts/" test -f "$SRC/drafts/notes/SKILL.md"
+check "draft: links it here" test "$(readlink "$HOME_BOX/.agents/skills/notes")" = "$SRC/drafts/notes"
+check "draft: git ignores it" test -z "$(git -C "$SRC" status --porcelain drafts 2>/dev/null)"
+run draft notes; check "draft: repeat is a no-op" has 'already exists'
+run skills; check "skills: lists the draft" has 'notes,.*draft'
+run ship notes
+check "ship: unwritten description fails, exit 1" test "$CODE" = 1 -a -d "$SRC/drafts/notes"
+sed -i.bak 's/^description: .*/description: Take notes. Use when asked to take notes./' "$SRC/drafts/notes/SKILL.md"
+rm "$SRC/drafts/notes/SKILL.md.bak"
+run ship notes
+check "ship: ready draft waits for --yes" test "$CODE" = 0 -a -d "$SRC/drafts/notes" -a ! -e "$SRC/skills/notes"
+check "ship: tells the agent to ask the user" has 'Ask the user'
+run ship notes --yes
+check "ship --yes: moves it to skills/" test -f "$SRC/skills/notes/SKILL.md" -a ! -e "$SRC/drafts/notes"
+check "ship --yes: this machine now reads the shipped copy" test "$(readlink "$HOME_BOX/.agents/skills/notes")" = "$SRC/skills/notes"
+run ship notes; check "ship: no such draft, exit 1" test "$CODE" = 1
+run install --yes; check "--yes outside ship: exit 2" test "$CODE" = 2
+
+# --- kit mode, with a stand-in kit that links like kit-core does
+HOME_BOX=$BOX/home-kit
+WS=$BOX/ws
+mkdir -p "$HOME_BOX/.config/kit" "$HOME_BOX/.agents/skills" "$BOX/bin" "$WS/kits" "$BOX/team/tdd"
+echo team > "$BOX/team/tdd/SKILL.md"
+ln -s "$BOX/team/tdd" "$HOME_BOX/.agents/skills/tdd"
+cat > "$HOME_BOX/.config/kit/machine.toml" <<TOML
+[machine]
+name = "box"
+workspace = "$WS"
+kits = [
+  { name = "team", url = "git@example.com:team/kit.git" }
+]
+TOML
+cat > "$BOX/bin/kit" <<KIT
+#!/usr/bin/env bash
+echo "kit \$*" >> "$BOX/kit.log"
+case "\$1 \${2:-}" in
+  "skills --verify" | "render --verify") exit 0 ;;
+  "skills --shadows") exit 0 ;;
+  "skills ")
+    for d in "$WS"/kits/gopher/skills/*/; do
+      d=\${d%/}; [ -f "\$d/SKILL.md" ] && ln -sfn "\$d" "$HOME_BOX/.agents/skills/\${d##*/}"
+    done ;;
+  "render ") cat "$WS"/kits/gopher/agents/*.md > "$HOME_BOX/AGENTS.md" 2>/dev/null ;;
+esac
+exit 0
+KIT
+chmod +x "$BOX/bin/kit"
+PATH_BOX=$BOX/bin:$PATH
+
+ORIGIN=$BOX/origin.git
+git init -q "$BOX/seed" -b main
+cp -R "$REPO/agents" "$REPO/skills" "$BOX/seed/"
+git -C "$BOX/seed" add -A
+git -C "$BOX/seed" -c user.name=t -c user.email=t@t commit -q -m seed
+git clone -q --bare "$BOX/seed" "$ORIGIN"
+
+cat > "$SRC/config.json" <<JSON
+{"mode": "kit",
+ "rules": {"skip": ["10-habits.md"]},
+ "skills": {"skip": ["research"]},
+ "kit": {"name": "gopher", "url": "$ORIGIN"}}
+JSON
+
+run install --check
+check "kit check: changes nothing" test ! -e "$WS/kits/gopher" -a -z "$(grep \"gopher\" "$HOME_BOX/.config/kit/machine.toml")"
+
+run install
+check "kit install: exit 0" test "$CODE" = 0
+check "kit install: clones the kit" test -d "$WS/kits/gopher/.git"
+check "kit install: registers last" test "$(grep -c 'name = ' "$HOME_BOX/.config/kit/machine.toml")" = 3 -a -n "$(tail -2 "$HOME_BOX/.config/kit/machine.toml" | grep '"gopher"')"
+check "kit install: keeps the first kit valid" grep -q 'kit.git" },' "$HOME_BOX/.config/kit/machine.toml"
+check "kit install: held skill left out of the clone" test ! -e "$WS/kits/gopher/skills/tdd"
+check "kit install: held skill still the team's" test "$(readlink "$HOME_BOX/.agents/skills/tdd")" = "$BOX/team/tdd"
+check "kit install: skipped skill left out" test ! -e "$WS/kits/gopher/skills/research"
+check "kit install: skipped rules left out" test ! -e "$WS/kits/gopher/agents/10-habits.md"
+check "kit install: other skills linked" test -e "$HOME_BOX/.agents/skills/deslop/SKILL.md"
+check "kit install: clone stays clean" test -z "$(git -C "$WS/kits/gopher" status --porcelain)"
+
+run install
+check "kit second install: no changes" has 'changed: 0'
+run
+check "kit home view: matches the config" has 'pending: 0'
+
+run draft kitnote
+check "kit draft: linked beside the kit's skills" test "$(readlink "$HOME_BOX/.agents/skills/kitnote")" = "$SRC/drafts/kitnote"
+sed -i.bak 's/^description: .*/description: Note. Use when asked./' "$SRC/drafts/kitnote/SKILL.md"
+run ship kitnote --yes
+check "kit ship: moved, and the draft link is gone" test -d "$SRC/skills/kitnote" -a ! -L "$HOME_BOX/.agents/skills/kitnote"
+check "kit ship: says this machine needs an update" has 'this one included'
+
+sed -i.bak 's/"rules": {"skip": \["10-habits.md"\]},//' "$SRC/config.json"
+run install
+check "kit: un-skipped rules come back" test -f "$WS/kits/gopher/agents/10-habits.md"
+
+exit $FAILED

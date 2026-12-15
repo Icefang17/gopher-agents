@@ -1,0 +1,25 @@
+{
+  "mode": "base",
+  "rules": {
+    "file": "~/AGENTS.md",
+    "links": ["~/.claude/CLAUDE.md", "~/.codex/AGENTS.md"],
+    "skip": []
+  },
+  "skills": {
+    "dirs": ["~/.agents/skills", "~/.claude/skills"],
+    "skip": []
+  },
+  "kit": {
+    "name": "gopher",
+    "url": "git@github.com:<you>/gopher-agents.git"
+  },
+  "bin": "~/.local/bin/gopher",
+  "tools": [
+    {
+      "name": "ripgrep",
+      "check": "rg",
+      "install": "brew install ripgrep",
+      "update": "brew upgrade ripgrep"
+    }
+  ]
+}
