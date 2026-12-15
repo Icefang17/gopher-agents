@@ -2,11 +2,17 @@
   "mode": "base",
   "rules": {
     "file": "~/AGENTS.md",
-    "links": ["~/.claude/CLAUDE.md", "~/.codex/AGENTS.md"],
+    "links": [
+      "~/.claude/CLAUDE.md",
+      "~/.codex/AGENTS.md"
+    ],
     "skip": []
   },
   "skills": {
-    "dirs": ["~/.agents/skills", "~/.claude/skills"],
+    "dirs": [
+      "~/.agents/skills",
+      "~/.claude/skills"
+    ],
     "skip": []
   },
   "kit": {
@@ -16,10 +22,52 @@
   "bin": "~/.local/bin/gopher",
   "tools": [
     {
-      "name": "ripgrep",
-      "check": "rg",
-      "install": "brew install ripgrep",
-      "update": "brew upgrade ripgrep"
+      "name": "herdr",
+      "check": "herdr",
+      "install": "curl -fsSL https://herdr.dev/install.sh | sh",
+      "update": "curl -fsSL https://herdr.dev/install.sh | sh"
+    },
+    {
+      "name": "rtk",
+      "check": "rtk",
+      "install": "curl -fsSL https://raw.githubusercontent.com/rtk-ai/rtk/refs/heads/master/install.sh | sh",
+      "update": "curl -fsSL https://raw.githubusercontent.com/rtk-ai/rtk/refs/heads/master/install.sh | sh"
+    },
+    {
+      "name": "quota-axi",
+      "check": "quota-axi",
+      "install": "npm install -g quota-axi",
+      "update": "npm install -g quota-axi@latest"
+    },
+    {
+      "name": "claude-swap",
+      "check": "cswap",
+      "install": "uv tool install claude-swap",
+      "update": "uv tool upgrade claude-swap"
+    },
+    {
+      "name": "gh",
+      "check": "gh",
+      "install": "brew install gh",
+      "update": "brew upgrade gh"
+    },
+    {
+      "name": "gh-axi",
+      "check": "gh-axi",
+      "install": "npm install -g gh-axi",
+      "update": "npm install -g gh-axi@latest"
+    },
+    {
+      "name": "treehouse",
+      "check": "treehouse",
+      "install": "curl -fsSL https://kunchenguid.github.io/treehouse/install.sh | sh",
+      "update": "curl -fsSL https://kunchenguid.github.io/treehouse/install.sh | sh"
+    },
+    {
+      "name": "no-mistakes",
+      "check": "no-mistakes",
+      "install": "curl -fsSL https://raw.githubusercontent.com/kunchenguid/no-mistakes/main/docs/install.sh | sh",
+      "update": "curl -fsSL https://raw.githubusercontent.com/kunchenguid/no-mistakes/main/docs/install.sh | sh"
     }
   ]
 }

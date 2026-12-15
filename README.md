@@ -76,6 +76,10 @@ A draft whose name a shipped skill or another owner already holds is reported, n
 
 An unknown key is an error, so a typo never passes silently.
 
+The example's `tools` list installs each tool from its public upstream, and assumes `curl`, `npm`, `uv` and, for `gh`, Homebrew are present.
+Tools run in list order, so a tool comes after what it needs: `gh-axi` after `gh`.
+On a machine where something else already keeps a tool current, such as an employer's kit, leave that tool out of `config.json`, or `gopher update` runs its update command as well.
+
 ## What it will not overwrite
 
 - An instruction file or link gopher did not write, or one edited since: it is reported, and `--force` replaces it and keeps the old one as `<file>.gopher-bak`.
