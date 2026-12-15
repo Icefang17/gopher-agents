@@ -15,6 +15,19 @@ This repo holds one person's agent rules (`agents/`), skills (`skills/`) and the
 
 Done when `./gopher` prints `pending: 0` and no `problems`.
 
+## Developing a skill
+
+A new skill starts in `drafts/`, which git ignores, and moves to `skills/` only when the user says it is ready.
+
+1. `./gopher draft <name>` creates `drafts/<name>/SKILL.md` and links it on this machine.
+   Write the skill there, following the `writing-for-agents` skill.
+2. `./gopher ship <name>` reports whether the draft passes its checks.
+3. Ask the user whether the skill is ready for every workstation, showing them what it does.
+   Run `./gopher ship <name> --yes` only after they say yes in this conversation: never pass `--yes` on your own judgment.
+4. Run the commit and push command `ship` prints, then `./gopher update` where it says to.
+
+To change a skill that already shipped, edit it in `skills/` and commit.
+
 ## Changing this repo
 
 - `gopher` is one bash program; python3 only reads `config.json` and edits the kit machine file.

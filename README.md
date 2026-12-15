@@ -24,7 +24,9 @@ An agent can do this for you: point it at this repo and it reads `AGENTS.md`.
 | `gopher` | This machine's state against the config: what is pending, what is wrong and its fix. |
 | `gopher install [--check] [--force]` | Makes the pending changes. `--check` only lists them. |
 | `gopher update [--check] [--force]` | Pulls the newest repo, installs, then runs each tool's update command. |
-| `gopher skills` | Every skill with its state here: `linked`, `yielded`, `skipped` or `missing`. |
+| `gopher skills` | Every skill and draft with its state here: `linked`, `draft`, `yielded`, `skipped` or `missing`. |
+| `gopher draft <name>` | Starts a skill in `drafts/<name>/` and links it on this machine. |
+| `gopher ship <name> [--yes]` | Reports whether a draft is ready; with `--yes`, moves it to `skills/`. |
 
 Output is [TOON](https://toonformat.dev), written for agents and readable by people.
 Exit 0 is success, 1 a problem that names its fix, 2 a usage error.
@@ -39,6 +41,20 @@ Exit 0 is success, 1 a problem that names its fix, 2 a usage error.
 In both modes a skill name that someone else already holds is **yielded**: gopher leaves that entry as it is.
 In kit mode it does this by leaving the skill out of its clone's checkout, so kit-core never sees a second copy to shadow the first with.
 Remove the other entry and run `gopher install` to take a skill over.
+
+## Developing a skill
+
+`drafts/` is where a new skill grows: git ignores it, so work in progress never reaches the remote or another workstation.
+
+1. `gopher draft <name>` writes `drafts/<name>/SKILL.md` and links it into this machine's skill dirs, in either mode, so agents here can try it as it is written.
+2. `gopher ship <name>` checks the draft: it has a `SKILL.md`, its frontmatter `name` matches the folder, its description is written, and no shipped skill has that name.
+   It moves nothing.
+3. `gopher ship <name> --yes` moves it to `skills/<name>/`.
+   `--yes` is your word that it is ready: an agent asks you before passing it.
+4. Commit and push `skills/<name>`, then run `gopher update` on each workstation.
+   On a kit-mode machine that includes the one you shipped from, since kit-core reads the kit's clone, which gets the skill from the remote.
+
+A draft whose name a shipped skill or another owner already holds is reported, never linked over it.
 
 ## config.json
 
@@ -70,6 +86,7 @@ An unknown key is an error, so a typo never passes silently.
 - `gopher`: the program.
 - `agents/*.md`: the rules, rendered in name order.
 - `skills/<name>/SKILL.md`: the skills.
+- `drafts/<name>/SKILL.md`: skills in progress, ignored by git.
 - `tests/run`: runs both modes against a throwaway home.
 
 `skills/` holds copies from [mattpocock/skills](https://github.com/mattpocock/skills) under `skills/LICENSE.mattpocock`.

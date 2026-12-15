@@ -12,7 +12,9 @@ When `gopher` is not on PATH, run `./gopher` from a clone of the gopher-agents r
 - `gopher install --check` lists what would change and changes nothing.
 - `gopher install` makes the changes; it is safe to repeat.
 - `gopher update` pulls the newest repo, installs, and runs each tool's update command.
-- `gopher skills` lists every skill with its state here.
+- `gopher skills` lists every skill and draft with its state here.
+- `gopher draft <name>` starts a skill in `drafts/`, which git ignores, and links it on this machine.
+- `gopher ship <name>` reports whether a draft is ready; `--yes` moves it to `skills/`.
 - `gopher <command> --help` has the flags.
 
 ## Modes
@@ -27,8 +29,14 @@ When `gopher` is not on PATH, run `./gopher` from a clone of the gopher-agents r
 - Take a skill name another owner holds: that skill shows as `yielded`.
   The user removes the other entry to take it over.
 
+## Developing a skill
+
+Write a new skill in `drafts/<name>/SKILL.md`, started with `gopher draft <name>`: it is linked here and never pushed.
+When it is done, run `gopher ship <name>`, then ask the user whether it is ready for every workstation.
+Pass `--yes` only after they say yes, then run the commit and push command `ship` prints.
+
 ## Changing the setup
 
-Edit rules in `agents/*.md` and skills in `skills/<name>/SKILL.md` in the repo, commit and push, then run `gopher update` on each machine.
+Edit rules in `agents/*.md` and shipped skills in `skills/<name>/SKILL.md` in the repo, commit and push, then run `gopher update` on each machine.
 Never edit the rendered instruction file or a linked skill in place.
 `config.json` belongs to one machine and is not committed; `config.example.json` shows every key.
