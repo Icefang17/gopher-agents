@@ -40,6 +40,12 @@
       "update": "npm install -g quota-axi@latest"
     },
     {
+      "name": "uv",
+      "check": "uv",
+      "install": "curl -LsSf https://astral.sh/uv/install.sh | sh",
+      "update": "uv self update"
+    },
+    {
       "name": "claude-swap",
       "check": "cswap",
       "install": "uv tool install claude-swap",
